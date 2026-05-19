@@ -1,0 +1,188 @@
+<template>
+  <div>
+    <h2>挖掘 RPOW</h2>
+    <div v-if="!sessionToken">
+      <p class="error">请先<router-link to="/login">登录</router-link>。</p>
+    </div>
+    <div v-else>
+      <div class="status">
+        <p>状态: <strong>{{ mining ? '挖矿中...' : '空闲' }}</strong></p>
+        <p>难度: <strong>{{ currentDifficulty }} bits</strong></p>
+        <p>奖励: <strong>{{ currentReward }} RPOW</strong></p>
+        <p>算力: <strong>{{ hashRate.toLocaleString() }} H/s</strong></p>
+        <p>总哈希数: <strong>{{ totalHashes.toLocaleString() }}</strong></p>
+        <p>上次铸造: <strong>{{ lastMint || '无' }}</strong></p>
+      </div>
+      <div class="controls">
+        <button @click="startMining" :disabled="mining">开始挖矿</button>
+        <button @click="stopMining" :disabled="!mining">停止</button>
+      </div>
+      <div v-if="minting" class="success">正在提交铸造...</div>
+      <div v-if="error" class="error">{{ error }}</div>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { ref, onMounted, onUnmounted } from 'vue'
+import { challenge, mint, stats as statsApi } from '../api'
+
+const sessionToken = ref('')
+const mining = ref(false)
+const minting = ref(false)
+const error = ref('')
+const currentDifficulty = ref(20)
+const currentReward = ref('50.000')
+const hashRate = ref(0)
+const totalHashes = ref(0)
+const lastMint = ref('')
+
+let hashCount = 0
+let lastHashCountTime = 0
+let statsInterval: any
+
+onMounted(() => {
+  sessionToken.value = localStorage.getItem('rpow_session') || ''
+  loadStats()
+  statsInterval = setInterval(loadStats, 30000)
+})
+
+onUnmounted(() => {
+  stopMining()
+  if (statsInterval) clearInterval(statsInterval)
+})
+
+async function loadStats() {
+  try {
+    const s = await statsApi.get()
+    currentDifficulty.value = s.difficulty
+    currentReward.value = s.reward
+  } catch {}
+}
+
+// 十六进制字符串转字节数组
+function hexToBytes(hex: string): Uint8Array {
+  const bytes = new Uint8Array(hex.length / 2)
+  for (let i = 0; i < hex.length; i += 2) {
+    bytes[i / 2] = parseInt(hex.substring(i, i + 2), 16)
+  }
+  return bytes
+}
+
+// 计算哈希末尾连续零比特数
+function trailingZeroBits(hash: Uint8Array): number {
+  let bits = 0
+  for (let i = hash.length - 1; i >= 0; i--) {
+    const byte = hash[i]
+    if (byte === 0) {
+      bits += 8
+      continue
+    }
+    for (let b = 0; b < 8; b++) {
+      if ((byte & (1 << b)) === 0) bits++
+      else return bits
+    }
+    return bits
+  }
+  return bits
+}
+
+// 执行挖矿（SHA-256哈希碰撞）
+async function doMine(challengeId: string, noncePrefixHex: string, difficultyBits: number) {
+  const prefix = hexToBytes(noncePrefixHex)
+  let nonce = 0n
+  hashCount = 0
+  lastHashCountTime = performance.now()
+
+  while (mining.value) {
+    // 每轮迭代10000次哈希，避免阻塞UI
+    for (let i = 0; i < 10000; i++) {
+      const nonceBuf = new Uint8Array(8)
+      const view = new DataView(nonceBuf.buffer)
+      view.setBigUint64(0, nonce, true) // 小端序
+
+      const preimage = new Uint8Array(prefix.length + 8)
+      preimage.set(prefix, 0)
+      preimage.set(nonceBuf, prefix.length)
+
+      const hashBytes = sha256(preimage)
+
+      hashCount++
+      totalHashes.value++
+
+      if (trailingZeroBits(hashBytes) >= difficultyBits) {
+        // 找到有效nonce！
+        const nonceStr = nonce.toString()
+        mining.value = false
+        await submitMint(challengeId, nonceStr)
+        return
+      }
+
+      nonce++
+    }
+
+    // 更新算力显示
+    const now = performance.now()
+    const elapsed = (now - lastHashCountTime) / 1000
+    if (elapsed > 0) {
+      hashRate.value = Math.round(hashCount / elapsed)
+    }
+
+    // 让出事件循环，避免UI卡顿
+    await new Promise(r => setTimeout(r, 0))
+  }
+}
+
+// 提交铸造请求
+async function submitMint(challengeId: string, nonce: string) {
+  minting.value = true
+  error.value = ''
+  try {
+    const result = await mint.submit(challengeId, nonce)
+    lastMint.value = `+${result.token.value} RPOW 于 ${new Date().toLocaleTimeString()}`
+    minting.value = false
+    // 自动开始下一轮挑战
+    startMining()
+  } catch (e: any) {
+    error.value = e.message
+    minting.value = false
+    mining.value = false
+  }
+}
+
+// 开始挖矿
+async function startMining() {
+  if (mining.value) return
+  error.value = ''
+  mining.value = true
+
+  try {
+    const ch = await challenge.get()
+    await doMine(ch.challenge_id, ch.nonce_prefix, ch.difficulty_bits)
+  } catch (e: any) {
+    error.value = e.message
+    mining.value = false
+  }
+}
+
+// 停止挖矿
+function stopMining() {
+  mining.value = false
+}
+</script>
+
+<style scoped>
+.status {
+  background: #0f0f0f;
+  border: 1px solid #1a1a1a;
+  padding: 15px;
+  margin-bottom: 15px;
+}
+.status p {
+  margin: 5px 0;
+}
+.controls {
+  display: flex;
+  gap: 10px;
+}
+</style>

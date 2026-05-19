@@ -1,0 +1,8 @@
+# SQLite版本不需要Docker
+# 如需Redis缓存，可取消注释下面内容：
+# version: '3.8'
+# services:
+#   redis:
+#     image: redis:7-alpine
+#     ports:
+#       - "56379:6379"
